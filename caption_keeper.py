@@ -1,369 +1,348 @@
-"""Caption Keeper — local screen-caption logger for Microsoft Teams on Windows.
-
-The program captures only a user-selected rectangle, OCRs it locally, and writes
-deduplicated speaker-labelled captions to Markdown and JSON files.
-"""
-
+"""Caption Keeper 2.0 for Windows. All OCR and storage stay on this device."""
 from __future__ import annotations
 
-import json
 import os
 import queue
-import re
 import threading
-import time
-from datetime import datetime
-from difflib import SequenceMatcher
 from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 
-import mss
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps
-from rapidocr_onnxruntime import RapidOCR
+from pickers import Picker
+from recording import Recorder, new_session, trim_area
+from window_source import Selection, WindowSource, enable_dpi_awareness, flash_taskbar, windows
 
 
 APP_DIR = Path.home() / "Documents" / "CaptionKeeper"
-
-
-def clean_caption(text: str) -> str:
-    text = re.sub(r"\s+", " ", text).strip()
-    # OCR occasionally leaves a standalone timestamp; it is not useful content.
-    return "" if re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", text) else text
-
-
-# These occur when an OCR word box contains both words, particularly after a
-# Teams caption has just scrolled.  This is deliberately a small, conservative
-# list: guessing arbitrary missing spaces is more harmful than leaving a rare
-# technical term untouched.
-COMMON_JOINED_WORDS = (
-    "and", "are", "because", "can", "could", "does", "for", "from", "have",
-    "not", "our", "that", "the", "their", "then", "this", "what", "with",
-    "would", "you",
-)
-
-
-def restore_obvious_spaces(text: str) -> str:
-    """Repair only very likely English word joins without inventing words."""
-    for word in COMMON_JOINED_WORDS:
-        # Avoid splitting a genuine short word or proper noun.  Requiring at
-        # least three letters on both sides keeps this correction conservative.
-        text = re.sub(rf"(?<=[a-z]{{3}}){word}(?=[a-z]{{3}})", f" {word} ", text,
-                      flags=re.IGNORECASE)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def similar(a: str, b: str) -> bool:
-    """Treat the scrolling overlap of two Teams caption frames as a duplicate."""
-    if not a or not b:
-        return False
-    if a in b or b in a:
-        return True
-    return SequenceMatcher(None, a.lower(), b.lower()).ratio() >= 0.86
-
-
-def looks_like_speaker_name(text: str) -> bool:
-    """Conservative recognition of the name line displayed above a Teams caption."""
-    text = format_speaker_name(text)
-    if not 2 <= len(text) <= 42 or re.search(r"[0-9.!?,;:，。！？]", text):
-        return False
-    # Chinese names are generally 2–6 Han characters. Permit a middle dot for
-    # international names written in Chinese.
-    if re.fullmatch(r"[\u3400-\u9fff·]{2,8}", text):
-        return True
-    # English display names normally have two or more title-cased name parts.
-    parts = re.split(r"[\s'-]+", text)
-    return len(parts) >= 2 and all(part and (part[0].isupper() or part.isupper()) for part in parts)
-
-
-def format_speaker_name(text: str) -> str:
-    """Restore spaces in a CamelCase display name, e.g. ScottGraybeal."""
-    text = text.strip()
-    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
-
-
-def split_known_speakers(lines: list[str], known_speakers: set[str]) -> list[str]:
-    """Separate a known speaker label when OCR has removed its inner spaces."""
-    output: list[str] = []
-    for line in lines:
-        # Prefer longer names so one name cannot split part of another.
-        for speaker in sorted(known_speakers, key=len, reverse=True):
-            compact = re.sub(r"\s+", "", speaker)
-            if len(compact) < 5:
-                continue
-            pattern = re.compile(re.escape(compact), re.IGNORECASE)
-            if not pattern.search(line):
-                continue
-            # A name embedded inside a caption is a boundary from an overlapping
-            # screen frame, not spoken text.
-            pieces = pattern.split(line)
-            for index, piece in enumerate(pieces):
-                if piece.strip():
-                    output.append(piece.strip())
-                if index < len(pieces) - 1:
-                    output.append(speaker)
-            break
-        else:
-            output.append(line)
-    return output
-
-
-def utterances_from_lines(lines: list[str], previous_speaker: str | None) -> tuple[list[dict[str, str]], str | None]:
-    """Convert Teams' alternating name/content rows into speaker-labelled turns."""
-    speaker = previous_speaker
-    content: list[str] = []
-    utterances: list[dict[str, str]] = []
-
-    def emit():
-        nonlocal content
-        message = " ".join(content).strip()
-        if message:
-            utterances.append({"speaker": speaker or "未辨識說話者", "text": message})
-        content = []
-
-    for line in lines:
-        if looks_like_speaker_name(line):
-            emit()
-            speaker = format_speaker_name(line)
-        else:
-            content.append(line)
-    emit()
-    return utterances, speaker
-
-
-class RegionPicker(tk.Toplevel):
-    def __init__(self, root: tk.Tk, callback):
-        super().__init__(root)
-        self.callback = callback
-        self.start = None
-        self.rect = None
-        self.attributes("-fullscreen", True)
-        self.attributes("-alpha", 0.25)
-        self.attributes("-topmost", True)
-        self.configure(bg="black")
-        self.canvas = tk.Canvas(self, cursor="cross", bg="black", highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<ButtonPress-1>", self.on_press)
-        self.canvas.bind("<B1-Motion>", self.on_drag)
-        self.canvas.bind("<ButtonRelease-1>", self.on_release)
-        self.bind("<Escape>", lambda _event: self.cancel())
-        self.focus_force()
-
-    def on_press(self, event):
-        self.start = (event.x_root, event.y_root)
-        self.rect = self.canvas.create_rectangle(event.x, event.y, event.x, event.y,
-                                                 outline="#57b6ff", width=3)
-
-    def on_drag(self, event):
-        if self.start and self.rect:
-            self.canvas.coords(self.rect, self.start[0], self.start[1], event.x_root, event.y_root)
-
-    def on_release(self, event):
-        if not self.start:
-            return
-        x1, y1 = self.start
-        x2, y2 = event.x_root, event.y_root
-        left, top = min(x1, x2), min(y1, y2)
-        width, height = abs(x2 - x1), abs(y2 - y1)
-        if width >= 80 and height >= 25:
-            self.callback({"left": left, "top": top, "width": width, "height": height})
-        self.destroy()
-
-    def cancel(self):
-        self.master.deiconify()
-        self.destroy()
+ICON = Path(__file__).with_name("caption-keeper.ico")
+VERSION = "2.0"
+BG = "#f3f6f9"
+NAVY = "#162c46"
+TEAL = "#00695d"
+MUTED = "#4d6278"
+FONT = "Microsoft JhengHei UI"
 
 
 class CaptionKeeper:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Caption Keeper — Teams 字幕記錄")
-        self.root.geometry("780x660")
-        self.root.minsize(650, 520)
-
-        self.region = None
-        self.running = False
-        self.ocr = None
-        self.events: queue.Queue[tuple[str, object]] = queue.Queue()
-        self.entries: list[dict[str, str]] = []
-        self.known_speakers: set[str] = set()
-        self.last_frame = ""
-        self.current_speaker: str | None = None
-        self.session_file: Path | None = None
-        self.stop_event = threading.Event()
-        self.capture_interval = 2
-        # Teams normally reserves about 40–55 physical pixels for the avatar.
-        # Start just to its right so name labels remain available to OCR.
-        self.left_crop = tk.IntVar(value=52)
-        self.capture_region = None
+        root.title(f"Caption Keeper {VERSION} — Teams 字幕記錄")
+        root.configure(bg=BG)
+        if ICON.is_file():
+            root.iconbitmap(default=str(ICON))
+        self.mode = tk.StringVar(value="window")
         self.interval = tk.IntVar(value=2)
-        self.status = tk.StringVar(value="先選取 Teams 即時字幕的區域。")
+        self.trim = tk.IntVar(value=0)
+        self.events = queue.Queue()
+        self.recorder = Recorder(self.events)
+        self.area = None
+        self.targets = []
+        self.session_file = None
+        self.busy = ""
+        self.stopping = threading.Event()
+        self.closing = False
+        self.error = ""
+        self.count = 0
         self._build_ui()
-        self.root.after(250, self.drain_events)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.change_mode()
+        root.update_idletasks()
+        width = min(root.winfo_screenwidth() - 30, max(780, root.winfo_reqwidth()))
+        height = min(root.winfo_screenheight() - 95, max(630, root.winfo_reqheight()))
+        root.geometry(f"{width}x{height}")
+        root.minsize(min(width, 720), min(height, 550))
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.after(100, self.drain_events)
 
     def _build_ui(self):
-        outer = ttk.Frame(self.root, padding=14)
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure(".", font=(FONT, 10), foreground=NAVY)
+        style.configure("TButton", padding=(11, 7), background="#ffffff",
+                        bordercolor="#c8d3df", lightcolor="#ffffff", darkcolor="#ffffff")
+        style.map("TButton", background=[("active", "#e7f0f6")])
+        style.configure("Action.TButton", background=TEAL, foreground="white",
+                        lightcolor=TEAL, darkcolor=TEAL, bordercolor=TEAL)
+        style.map("Action.TButton", background=[("disabled", "#ced9dd"), ("active", "#00594e")],
+                  foreground=[("disabled", "#506476"), ("!disabled", "white")])
+        style.configure("TRadiobutton", background="white")
+        style.map("TRadiobutton", background=[("active", "white")])
+
+        outer = tk.Frame(self.root, bg=BG, padx=20, pady=16)
         outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="Caption Keeper", font=("Segoe UI", 18, "bold")).pack(anchor="w")
-        ttk.Label(outer, text="只讀取你框選的 Teams 即時字幕區域；所有紀錄只保存在你的電腦。",
-                  wraplength=720).pack(anchor="w", pady=(2, 10))
-
-        controls = ttk.Frame(outer)
-        controls.pack(fill="x", pady=4)
-        self.pick_button = ttk.Button(controls, text="1. 選取字幕區域", command=self.pick_region)
+        header = tk.Frame(outer, bg=BG)
+        header.pack(fill="x", pady=(0, 12))
+        tk.Label(header, text=f"Caption Keeper {VERSION}", fg=NAVY, bg=BG,
+                 font=("Segoe UI", 19, "bold")).pack(side="left")
+        ttk.Button(header, text="開啟最新紀錄資料夾", command=self.open_folder).pack(side="right")
+        box = tk.Frame(outer, bg="white", padx=16, pady=12,
+                       highlightthickness=1, highlightbackground="#dbe4ec")
+        box.pack(fill="x")
+        modes = tk.Frame(box, bg="white")
+        modes.pack(fill="x")
+        tk.Label(modes, text="擷取模式", font=(FONT, 10, "bold"), fg=NAVY,
+                 bg="white").pack(side="left", padx=(0, 18))
+        self.controls = []
+        for name, mode in (("背景視窗", "window"), ("螢幕區域", "screen")):
+            button = ttk.Radiobutton(modes, text=name, value=mode, variable=self.mode,
+                                     command=self.change_mode)
+            button.pack(side="left", padx=(0, 18))
+            self.controls.append(button)
+        self.hint = tk.Label(box, bg="white", fg=MUTED, font=(FONT, 10),
+                             anchor="w", justify="left", wraplength=650)
+        self.hint.pack(fill="x", pady=(8, 10))
+        self.source_row = row = tk.Frame(box, bg="white")
+        row.pack(fill="x", pady=(0, 12))
+        self.combo = ttk.Combobox(row, state="readonly", width=30, font=(FONT, 10))
+        self.combo.pack(side="left", fill="x", expand=True)
+        self.combo.bind("<<ComboboxSelected>>", self.changed_target)
+        refresh = ttk.Button(row, text="重新整理", command=self.refresh)
+        refresh.pack(side="left", padx=(8, 0))
+        self.controls.append(refresh)
+        settings = self.settings = tk.Frame(box, bg="white")
+        settings.pack(fill="x")
+        for title, var, low, high, step in (
+            ("擷取間隔（秒）", self.interval, 1, 10, 1),
+            ("略過左欄（px）", self.trim, 0, 500, 1),
+        ):
+            tk.Label(settings, text=title, fg=NAVY, bg="white",
+                     font=(FONT, 10)).pack(side="left")
+            spin = ttk.Spinbox(settings, from_=low, to=high, width=5,
+                               increment=step, textvariable=var, font=(FONT, 10))
+            spin.pack(side="left", padx=(0, 16))
+            self.controls.append(spin)
+        buttons = tk.Frame(box, bg="white")
+        buttons.pack(fill="x", pady=(12, 0))
+        self.pick_button = ttk.Button(buttons, command=self.pick)
         self.pick_button.pack(side="left")
-        self.start_button = ttk.Button(controls, text="2. 開始記錄", command=self.toggle_recording, state="disabled")
-        self.start_button.pack(side="left", padx=8)
-        self.open_folder_button = ttk.Button(
-            controls, text="開啟最新紀錄資料夾", command=self.open_recording_folder
-        )
-        self.open_folder_button.pack(side="left", padx=(0, 12))
-        ttk.Label(controls, text="擷取頻率（秒）").pack(side="left", padx=(12, 2))
-        ttk.Spinbox(controls, from_=1, to=10, width=4, textvariable=self.interval).pack(side="left")
-        ttk.Label(controls, text="略過頭像左欄（px）").pack(side="left", padx=(12, 2))
-        ttk.Spinbox(controls, from_=0, to=500, increment=10, width=5, textvariable=self.left_crop).pack(side="left")
-
-        ttk.Label(outer, textvariable=self.status, foreground="#246b3b").pack(anchor="w", pady=(2, 7))
-        self.preview = scrolledtext.ScrolledText(outer, height=18, wrap="word", state="disabled", font=("Segoe UI", 10))
+        self.start_button = ttk.Button(buttons, text="開始記錄", command=self.toggle,
+                                       style="Action.TButton")
+        self.start_button.pack(side="left", padx=10)
+        self.info = tk.Label(buttons, text="", fg=MUTED, bg="white", font=(FONT, 10))
+        self.info.pack(side="left")
+        self.status = tk.Label(outer, bg=BG, fg=MUTED, font=(FONT, 10, "bold"),
+                               wraplength=650, anchor="w", justify="left")
+        self.status.pack(fill="x", pady=10)
+        self.preview = scrolledtext.ScrolledText(
+            outer, height=10, width=40, wrap="word", state="disabled", bd=0,
+            font=("Segoe UI", 11), fg=NAVY, padx=14, pady=10, spacing3=4)
         self.preview.pack(fill="both", expand=True)
+        self.preview.tag_configure("speaker", foreground=TEAL, font=(FONT, 10, "bold"))
+        self.footer = tk.Label(outer, text="本機辨識　·　不錄音　·　儲存為 Markdown 和 JSON",
+                               font=(FONT, 9), bg=BG, fg=MUTED, anchor="w")
+        self.footer.pack(fill="x", pady=(10, 0))
 
-    def pick_region(self):
-        self.root.withdraw()
-        def selected(region):
-            self.region = region
-            self.root.deiconify()
-            self.start_button.config(state="normal")
-            self.status.set(f"已選取字幕區域：{region['width']} × {region['height']}。請確認字幕面板保持在此位置。")
-        picker = RegionPicker(self.root, selected)
-        picker.protocol("WM_DELETE_WINDOW", lambda: (picker.destroy(), self.root.deiconify()))
+    def set_status(self, kind, text):
+        color = {"active": TEAL, "warning": "#9a4a04", "normal": MUTED}
+        self.status.configure(text=text, fg=color[kind])
+        if kind == "warning" and not self.closing:
+            flash_taskbar(self.root.winfo_id())
 
-    def toggle_recording(self):
-        if self.running:
-            self.stop_recording()
+    def update_controls(self):
+        idle = not self.busy
+        for widget in self.controls:
+            widget.configure(state="normal" if idle else "disabled")
+        self.combo.configure(state="readonly" if idle else "disabled")
+        ready = self.mode.get() == "screen" or self.combo.current() >= 0
+        self.pick_button.configure(state="normal" if idle and ready else "disabled")
+        if self.busy in ("preview", "record"):
+            self.start_button.configure(state="normal", text="停止記錄" if self.busy == "record" else "取消預覽")
+        elif self.busy:
+            self.start_button.configure(state="disabled", text="停止中…")
         else:
-            self.start_recording()
+            self.start_button.configure(text="開始記錄", state="normal" if self.area else "disabled")
 
-    def start_recording(self):
-        if not self.region:
+    def change_mode(self):
+        self.area = None
+        self.info.configure(text="")
+        if self.mode.get() == "window":
+            self.source_row.pack(fill="x", before=self.settings, pady=(0, 12))
+            self.hint.configure(text="選取 Teams 字幕或會議視窗，再從預覽框選姓名與字幕。可以切換程式，請勿最小化來源視窗。")
+            self.trim.set(0)
+            self.pick_button.configure(text="預覽並框選字幕")
+            self.refresh()
+        else:
+            self.source_row.pack_forget()
+            self.hint.configure(text="依照螢幕座標擷取。框選時請包含頭像、姓名和字幕。其他視窗蓋住此區時，內容也會被辨識。")
+            self.trim.set(52)
+            self.pick_button.configure(text="選取螢幕區域")
+            self.set_status("normal", "請在螢幕上框選字幕。按 Esc 可取消。")
+            self.update_controls()
+
+    def changed_target(self, event=None):
+        self.area = None
+        self.info.configure(text="")
+        self.set_status("normal", "先確認來源，再按「預覽並框選字幕」。")
+        self.update_controls()
+
+    def refresh(self):
+        self.targets = windows()
+        self.combo.set("")
+        self.combo.configure(values=[f"{i}. {w.title}" for i, w in enumerate(self.targets, 1)])
+        self.changed_target()
+        self.set_status("normal", "請從清單選取視窗。若找不到 Teams，請開啟字幕後重新整理。")
+
+    def pick(self):
+        if self.busy:
             return
-        APP_DIR.mkdir(parents=True, exist_ok=True)
-        started = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        self.session_file = APP_DIR / f"teams-captions_{started}.md"
-        self.entries, self.last_frame, self.current_speaker = [], "", None
-        self.known_speakers = set()
-        self._write_file(header=True)
-        self.stop_event.clear()
-        self.capture_interval = max(1, self.interval.get())
-        trim = min(max(0, self.left_crop.get()), max(0, self.region["width"] - 80))
-        self.capture_region = {
-            "left": self.region["left"] + trim,
-            "top": self.region["top"],
-            "width": self.region["width"] - trim,
-            "height": self.region["height"],
-        }
-        self.running = True
-        self.start_button.config(text="停止記錄")
-        self.status.set(f"記錄中：略過左側 {trim}px 的頭像欄；姓名與字幕會被保留。")
-        threading.Thread(target=self.capture_loop, daemon=True).start()
+        self.area = None
+        self.info.configure(text="")
+        if self.mode.get() == "screen":
+            self.root.withdraw()
+            try:
+                Picker(self.root, self.selected)
+            except tk.TclError:
+                self.root.deiconify()
+                self.selected(None)
+            return
+        index = self.combo.current()
+        if index < 0:
+            return
+        target = self.targets[index]
+        self.busy = "preview"
+        self.stopping.clear()
+        self.update_controls()
+        self.set_status("normal", "正在取得指定視窗的預覽…")
+        threading.Thread(target=self.load_preview, args=(target,), daemon=True).start()
 
-    def open_recording_folder(self):
-        """Open the folder that contains this session (or the normal save folder)."""
-        folder = self.session_file.parent if self.session_file else APP_DIR
-        folder.mkdir(parents=True, exist_ok=True)
+    def load_preview(self, target):
         try:
-            os.startfile(folder)  # type: ignore[attr-defined]  # Windows only
-        except OSError as exc:
-            messagebox.showerror("無法開啟資料夾", str(exc))
-
-    def stop_recording(self):
-        self.running = False
-        self.stop_event.set()
-        self.start_button.config(text="2. 開始記錄")
-        self.status.set(f"已停止。已保存 {len(self.entries)} 則字幕至 {self.session_file}")
-
-    def capture_loop(self):
-        try:
-            self.ocr = self.ocr or RapidOCR()
-            with mss.mss() as screen:
-                while not self.stop_event.is_set():
-                    frame = screen.grab(self.capture_region)
-                    image = Image.frombytes("RGB", frame.size, frame.rgb)
-                    # A larger, autocontrasted image gives RapidOCR more detail
-                    # on Teams' small anti-aliased caption font.  Sharpening is
-                    # mild so it does not turn punctuation into letters.
-                    image = ImageOps.grayscale(image).resize((image.width * 3, image.height * 3))
-                    image = ImageOps.autocontrast(image, cutoff=1)
-                    image = ImageEnhance.Contrast(image).enhance(1.35)
-                    image = image.filter(ImageFilter.UnsharpMask(radius=1, percent=110, threshold=3))
-                    result, _elapsed = self.ocr(image)
-                    # Keep only credible text.  In particular, low-confidence
-                    # character soup from avatars and caption-panel ornaments is
-                    # much worse than a missed frame because it is written to the
-                    # permanent log.  RapidOCR already orders the boxes top-down.
-                    recognized: list[str] = []
-                    if result:
-                        for item in result:
-                            text = clean_caption(item[1])
-                            confidence = item[2] if len(item) >= 3 else 1.0
-                            letters = sum(char.isalpha() for char in text)
-                            noisy = sum(not (char.isalpha() or char.isspace() or char in ".,?!'-:#%") for char in text)
-                            if not text or confidence < 0.62:
-                                continue
-                            if len(text) >= 10 and letters / len(text) < 0.45:
-                                continue
-                            if noisy > max(2, len(text) // 4):
-                                continue
-                            recognized.append(restore_obvious_spaces(text))
-                    lines = split_known_speakers(recognized, self.known_speakers)
-                    utterances, self.current_speaker = utterances_from_lines(lines, self.current_speaker)
-                    for entry in utterances:
-                        if entry["speaker"] != "未辨識說話者":
-                            self.known_speakers.add(entry["speaker"])
-                        seen = any(
-                            old["speaker"] == entry["speaker"] and similar(old["text"], entry["text"])
-                            for old in self.entries[-80:]
-                        )
-                        if not seen:
-                            self.entries.append(entry)
-                            self._write_file()
-                            self.events.put(("caption", entry))
-                    self.stop_event.wait(self.capture_interval)
+            with WindowSource(target) as source:
+                client = target.client_size()
+                image = source.preview(self.stopping)
+                if image and client != target.client_size():
+                    raise RuntimeError("視窗尺寸已變更，請重新預覽。")
+            result = (target, image, client, "")
         except Exception as exc:
-            self.events.put(("error", str(exc)))
+            result = (target, None, None, str(exc))
+        self.events.put(("preview", result))
 
-    def _write_file(self, header=False):
-        if not self.session_file:
+    def show_picker(self, target, image, client, error):
+        self.busy = ""
+        if self.closing:
             return
-        lines = ["# Teams 即時字幕紀錄", ""]
-        for item in self.entries:
-            lines.extend([f"**{item['speaker']}**", item["text"], ""])
-        self.session_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        self.session_file.with_suffix(".json").write_text(json.dumps(self.entries, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.update_controls()
+        if self.stopping.is_set() or not image:
+            self.set_status("warning", error or "已取消預覽。")
+            return
+        size = image.size
+        def selected(box):
+            self.selected(Selection(target, size, box, client) if box else None)
+        self.set_status("normal", "請在預覽中框選姓名與字幕。")
+        Picker(self.root, selected, image)
+
+    def selected(self, area):
+        self.area = area
+        self.update_controls()
+        if not area:
+            self.set_status("normal", "已取消選取。")
+            return
+        if isinstance(area, Selection):
+            x1, y1, x2, y2 = area.box
+            width, height = x2 - x1, y2 - y1
+        else:
+            width, height = area["width"], area["height"]
+        self.info.configure(text=f"已選取 {width} × {height} px")
+        self.set_status("active", "已就緒。按「開始記錄」後才會辨識及儲存字幕。")
+
+    def open_folder(self):
+        folder = self.session_file.parent if self.session_file else APP_DIR
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(folder)
+        except OSError as exc:
+            messagebox.showerror("無法開啟紀錄資料夾", str(exc), parent=self.root)
+
+    def toggle(self):
+        if self.busy:
+            self.stopping.set()
+            self.busy = "stopping"
+            self.update_controls()
+            self.set_status("normal", "正在停止擷取…")
+            return
+        if not self.area:
+            return
+        try:
+            interval, trim = self.interval.get(), self.trim.get()
+            if not 1 <= interval <= 10 or not 0 <= trim <= 500:
+                raise ValueError
+        except (ValueError, tk.TclError):
+            self.set_status("warning", "間隔請填 1–10 秒，左欄請填 0–500 px。")
+            return
+        try:
+            area = trim_area(self.area, trim)
+            if isinstance(area, Selection):
+                reason = area.target.check()
+                if reason:
+                    self.set_status("warning", reason)
+                    return
+            self.session_file = new_session(APP_DIR)
+        except (RuntimeError, OSError) as exc:
+            self.set_status("warning", str(exc))
+            return
+        self.error = ""
+        self.show_entries([])
+        self.busy = "record"
+        self.stopping.clear()
+        self.footer.configure(text=f"本機儲存　·　{self.session_file.name}　及 JSON")
+        self.set_status("normal", "啟動本機辨識中…")
+        self.update_controls()
+        threading.Thread(target=self.recorder.run, daemon=True, args=(
+            area, interval, self.session_file, self.stopping)).start()
+
+    def show_entries(self, entries):
+        self.count = len(entries)
+        widget = self.preview
+        first, last = widget.yview()
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        for item in entries:
+            widget.insert("end", item["speaker"] + "\n", "speaker")
+            widget.insert("end", item["text"] + "\n\n")
+        if last > 0.98:
+            widget.see("end")
+        else:
+            widget.yview_moveto(first)
+        widget.configure(state="disabled")
 
     def drain_events(self):
         try:
             while True:
                 kind, data = self.events.get_nowait()
-                if kind == "caption":
-                    self.preview.config(state="normal")
-                    self.preview.insert("end", f"{data['speaker']}\n{data['text']}\n\n")
-                    self.preview.see("end")
-                    self.preview.config(state="disabled")
-                else:
-                    self.stop_recording()
-                    messagebox.showerror("字幕擷取停止", str(data))
+                if kind == "preview":
+                    self.show_picker(*data)
+                elif kind == "entries":
+                    self.show_entries(data)
+                elif kind == "status" and self.busy == "record":
+                    self.set_status(*data)
+                elif kind == "failure":
+                    self.error = data
+                elif kind == "done":
+                    self.busy = ""
+                    if self.error:
+                        self.set_status("warning", "已停止。" + self.error)
+                        if isinstance(self.area, Selection):
+                            self.area = None
+                            self.info.configure(text="")
+                    else:
+                        self.set_status("active", f"已停止，已儲存 {self.count} 則字幕。")
+                    self.update_controls()
         except queue.Empty:
             pass
-        self.root.after(250, self.drain_events)
+        if self.closing and not self.busy:
+            self.root.destroy()
+        else:
+            self.root.after(100, self.drain_events)
 
     def close(self):
-        self.stop_event.set()
-        self.root.destroy()
+        if self.busy:
+            self.closing = True
+            self.toggle()
+        else:
+            self.root.destroy()
 
 
 if __name__ == "__main__":
-    app = tk.Tk()
-    CaptionKeeper(app)
-    app.mainloop()
-
+    enable_dpi_awareness()
+    root = tk.Tk()
+    CaptionKeeper(root)
+    root.mainloop()

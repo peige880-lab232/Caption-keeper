@@ -1,4 +1,4 @@
 mss>=10.0.0
 Pillow>=10.0.0
-rapidocr_onnxruntime>=1.2.3
-
+rapidocr_onnxruntime>=1.4.4
+windows-capture==2.0.1

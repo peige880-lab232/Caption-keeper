@@ -1,8 +1,13 @@
 @echo off
-py -3.12 "%~dp0caption_keeper.py"
+setlocal
+cd /d "%~dp0"
+if exist "%LocalAppData%\Programs\Python\Python312\python.exe" (
+  "%LocalAppData%\Programs\Python\Python312\python.exe" -B "%~dp0caption_keeper.py"
+) else (
+  py -3.12 -B "%~dp0caption_keeper.py"
+)
 if errorlevel 1 (
   echo.
-  echo 無法啟動 Caption Keeper。請確認 Python 3.12 與需求套件已安裝。
+  echo Check Python 3.12 x64 and requirements.txt for Caption Keeper 2.0.
   pause
 )
-
